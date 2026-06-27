@@ -6,6 +6,9 @@ results/
 reports/
 baselines/
 
+# Конфіг цілей — містить реальні URL проекту (скопіюй з targets.example.yaml)
+config/targets.yaml
+
 # Захоплені під-запити — містять URL конкретного середовища
 src/captures/
 

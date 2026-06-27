@@ -28,7 +28,7 @@
 
 | Фаза | Скрипт | Тривалість | Мета |
 |------|--------|-----------|------|
-| 1. Stress | кроки зі `stress_steps` | 2 хв/крок | Знайти MAX_RPS (де P95 > SLO або помилки > 1%) |
+| 1. Stress | кроки зі `stress_steps` | 1 хв/крок | Знайти MAX_RPS (де P95 > SLO або помилки > 1%) |
 | 2. Stability | 65% × MAX_RPS | 10 хв | Підтвердити стабільну роботу |
 | 3. Soak | 65% × MAX_RPS | 1 год | Виявити витоки пам'яті та деградацію |
 | 4. Peak Burst | 90% × MAX_RPS | 5 хв | Перевірити пікове навантаження |
@@ -76,8 +76,44 @@ const errRate = raw.metrics?.http_req_failed?.value;      // rate 0..1
 
 ## Конфіги
 
-- `config/targets.yaml` — pages + endpoints + SLO
-- `config/settings.yaml` — stress_steps, тривалості фаз, SLO, VU-коефіцієнти
+| Файл | Призначення |
+|------|-------------|
+| `config/targets.yaml` | pages + endpoints + SLO **← не в git, з targets.example.yaml** |
+| `config/targets.example.yaml` | шаблон з прикладами для нових користувачів |
+| `config/settings.yaml` | SLO, VU-коефіцієнти |
+| `config/phases/*.yaml` | параметри кожної фази (stress_steps, тривалості, ratio) |
+| `config/session.yaml` | стан сесії: max_rps після стрес-тесту, override RPS/duration |
+
+## Пріоритет конфігів
+
+```
+session.yaml → config/phases/*.yaml → config/settings.yaml
+```
+
+## Фазові параметри (config/phases/)
+
+- `stress.yaml`: `stress_steps`, `step_duration`, `stress_start_rps`
+- `stability.yaml`: `ratio` (0.65), `duration` (10m)
+- `soak.yaml`: `duration` (1h), `retry_ratio` (0.80), `max_retries` (3)
+- `peak.yaml`: `ratio` (0.90), `duration` (5m)
+
+## CLI-флаги rps-runner.mjs
+
+```bash
+node scripts/rps-runner.mjs [runId] [--quick] [--phase stress|stability|soak|peak] [--endpoints-only|--all]
+```
+
+- `--quick` → step=1m, stability=5m, пропустити soak+peak
+- `--phase <name>` → запустити тільки одну фазу (читає/пише session.yaml)
+- `--endpoints-only` → тільки ендпоінти
+- `--all` → сторінки + ендпоінти
+
+## build-report.mjs CLI
+
+```bash
+node reporter/build-report.mjs --run-id <runId>
+```
+Приймає `--run-id`, а **не** позиційний аргумент.
 
 ## Правила
 
@@ -85,6 +121,7 @@ const errRate = raw.metrics?.http_req_failed?.value;      // rate 0..1
 - Verbose-агентів (capturer, runner) запускай з форком контексту.
 - Мова звіту — з репліки користувача, інакше з `config/settings.yaml`.
 - `summaryTrendStats`: тільки `avg`, `min`, `med`, `max`, `p(N)`, `count`. `rate` — не валідне значення.
+- Якщо `config/targets.yaml` відсутній — нагадай скопіювати з `targets.example.yaml`.
 
 ## Безпека (незмінно)
 

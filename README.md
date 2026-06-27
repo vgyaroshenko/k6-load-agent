@@ -1,186 +1,194 @@
 # k6 Load Agent
 
-Автономна система нагрузочного тестування на k6. По одній репліці користувача запускає повний 4-фазний цикл і генерує клієнтський HTML-звіт.
+Автономна система навантажувального тестування на k6. По одній репліці запускає повний 4-фазний RPS-цикл і генерує HTML-звіт.
 
 ## Методологія (4 фази RPS)
 
-| Фаза | Назва | Тривалість | Мета |
-|------|-------|-----------|------|
-| 1 | **Stress** | 2 хв / крок | Знайти MAX_RPS — точку деградації (P95 > 3с або помилки > 1%) |
-| 2 | **Stability** | 10 хв | Підтвердити STABLE_RPS = 65% × MAX_RPS |
-| 3 | **Soak** | 1 год | Виявити витоки пам'яті та деградацію під тривалим навантаженням |
-| 4 | **Peak Burst** | 5 хв | Перевірити 90% × MAX_RPS — «чорна п'ятниця» |
+| Фаза | Тривалість | Мета |
+|------|-----------|------|
+| **Stress** | 1 хв / крок | Знайти MAX_RPS — поріг деградації (P95 > SLO або помилки > 1%) |
+| **Stability** | 10 хв | Підтвердити STABLE_RPS = 65% × MAX_RPS |
+| **Soak** | 1 год | Виявити витоки пам'яті та деградацію |
+| **Peak Burst** | 5 хв | Перевірити 90% × MAX_RPS |
 
-Human-gate лише якщо RPS=1 не проходить SLO або URL відповідає не 2xx. В іншому випадку — повний автоматичний цикл.
+Human-gate — лише якщо RPS=1 не проходить SLO або URL відповідає не 2xx.
 
-## Два рівні тестування
+## Встановлення
 
-- **Level A — Сторінки (`pages`)**: headless Playwright захоплює всі першопартійні під-запити → replay через `constant-arrival-rate`
-- **Level B — Ендпоінти (`endpoints`)**: ізольоване навантаження на API для локалізації проблем бекенду
-
-## Структура проекту
-
-```
-k6-load-agent/
-├── config/
-│   ├── targets.yaml          # Сторінки та ендпоінти для тестування
-│   ├── settings.yaml         # RPS-кроки, тривалості фаз, SLO, VU-параметри
-│   └── profiles.yaml         # (legacy) профілі навантаження
-│
-├── scripts/
-│   ├── rps-runner.mjs        # ★ Головний оркестратор — запускає всі 4 фази
-│   ├── script-generator.mjs  # Генерує k6-скрипти з constant-arrival-rate
-│   ├── capturer.mjs          # Playwright: захоплює під-запити сторінок
-│   ├── planner.mjs           # Читає конфіги, будує план прогонів
-│   └── analyzer.mjs          # Аналізує rps-summary.json → analysis.json
-│
-├── src/
-│   ├── scenarios/            # Згенеровані k6-скрипти (git-ignored)
-│   │   ├── ep__*__rps.js     # Level B: ендпоінти
-│   │   └── page__*__rps.js   # Level A: сторінки
-│   ├── captures/             # HAR-бандли від capturer (git-ignored)
-│   │   └── *.bundle.json
-│   ├── lib/
-│   │   ├── http.js           # Обгортки над k6/http
-│   │   ├── auth.js           # Bearer / Basic / API-key автентифікація
-│   │   ├── metrics.js        # Кастомні k6-метрики
-│   │   ├── thresholds.js     # Побудова порогів за SLO
-│   │   └── checks.js         # Хелпери для k6 check()
-│   └── summary/
-│       └── handleSummary.js  # Форматер підсумку + запис summary-файлу
-│
-├── reporter/
-│   └── build-report.mjs      # Генератор самодостатнього HTML-звіту
-│
-├── results/                  # Результати прогонів (git-ignored)
-│   └── <runId>/
-│       ├── rps-summary.json  # Сирі дані всіх фаз
-│       └── analysis.json     # Оброблені метрики
-│
-├── reports/                  # Готові HTML-звіти (git-ignored)
-│   └── <runId>/report.html
-│
-├── CLAUDE.md                 # Інструкції для Claude Code
-├── package.json
-└── .gitignore
-```
-
-## Швидкий старт
-
-### 1. Встановлення
+**Вимоги:** Node.js ≥ 18, k6 v1.3.0+
 
 ```bash
 npm install
 npx playwright install chromium
 ```
 
-### 2. Налаштування цілей
+## Швидкий старт
 
-Відредагуйте `config/targets.yaml`:
+### 1. Налаштуй цілі
+
+```bash
+cp config/targets.example.yaml config/targets.yaml
+```
+
+Відредагуй `config/targets.yaml` — вкажи свої URL, SLO і `stress_start_rps` для кожної сторінки.
+
+> `config/targets.yaml` є в `.gitignore` — реальні URL не потраплять у репозиторій.
+
+### 2. Запусти тест через Claude Code
+
+```
+/rps
+```
+
+Claude сам запитає що тестуємо (сторінки чи ендпоінти), виконає захоплення під-запитів, запустить 4 фази і згенерує звіт.
+
+### 3. Або запусти вручну
+
+```bash
+# Захопити під-запити сторінок (один раз або при зміні сторінки)
+node scripts/capturer.mjs
+
+# Згенерувати k6-скрипти
+node scripts/script-generator.mjs
+
+# Запустити повний цикл
+node scripts/rps-runner.mjs
+
+# Тільки одну фазу
+node scripts/rps-runner.mjs --phase stress
+node scripts/rps-runner.mjs --phase stability
+node scripts/rps-runner.mjs --phase soak
+node scripts/rps-runner.mjs --phase peak
+
+# Швидка перевірка (~25 хв, без Soak і Peak)
+node scripts/rps-runner.mjs --quick
+
+# Аналіз і звіт
+node scripts/analyzer.mjs <runId>
+node reporter/build-report.mjs --run-id <runId>
+```
+
+## Конфігурація
+
+### `config/targets.yaml` (не в git)
 
 ```yaml
+defaults:
+  base_url: "https://www.your-site.com"
+
+slo:
+  http_req_duration_p95_ms: 3000   # P95 ≤ 3 сек
+  error_rate_max: 0.01              # помилки < 1%
+
 pages:
   - name: home
-    url: https://your-site.com/
-    description: "Головна сторінка"
+    url: https://www.your-site.com/
+    stress_start_rps: 8            # старт стрес-тесту з цього RPS
 
 endpoints:
   - name: categories_api
     url: https://api.your-site.com/categories
     method: GET
     kind: read
+    stress_start_rps: 16
 ```
 
-### 3. Захоплення під-запитів сторінок
+Дивись повний приклад у `config/targets.example.yaml`.
 
-```bash
-node scripts/capturer.mjs
-# Зберігає src/captures/<name>.bundle.json
-```
+### `config/phases/` — параметри фаз
 
-### 4. Генерація k6-скриптів
+| Файл | Параметри |
+|------|-----------|
+| `stress.yaml` | `stress_steps`, `step_duration`, `stress_start_rps` |
+| `stability.yaml` | `ratio` (0.65), `duration` (10m) |
+| `soak.yaml` | `duration` (1h), `retry_ratio`, `max_retries` |
+| `peak.yaml` | `ratio` (0.90), `duration` (5m) |
 
-```bash
-node scripts/script-generator.mjs
-# Зберігає src/scenarios/*__rps.js + manifest.json
-```
+### `config/session.yaml` — поточна сесія
 
-### 5. Запуск 4-фазного тесту
-
-```bash
-node scripts/rps-runner.mjs
-# або з явним runId:
-node scripts/rps-runner.mjs 20260626120000
-```
-
-Автоматично запускає всі фази для кожної цілі. Human-gate лише при критичних проблемах.
-
-### 6. Аналіз і звіт
-
-```bash
-node scripts/analyzer.mjs <runId>
-node reporter/build-report.mjs --run-id <runId>
-# → reports/<runId>/report.html
-```
-
-## Конфігурація
-
-### `config/targets.yaml`
+Після `/stress` runner автоматично записує `max_rps`. Перед `/stability`, `/soak`, `/peak` можна вручну вказати RPS і тривалість:
 
 ```yaml
-slo:
-  http_req_duration_p95_ms: 3000   # SLO: P95 ≤ 3 секунди
-  error_rate_max: 0.01              # SLO: помилки < 1%
+stress:
+  max_rps: 32           # заповнює runner після стрес-тесту
 
-pages:
-  - name: <slug>
-    url: <full-url>
-    description: <опис>
+stability:
+  rps:                  # порожньо = 65% × max_rps
+  duration: "2m"        # порожньо = 10m. "2m" для відладки
 
-endpoints:
-  - name: <slug>
-    url: <full-url>
-    method: GET | POST | PUT | DELETE
-    kind: read | write
-    links_page: <page-name>   # пов'язана сторінка для воронки
+soak:
+  duration: "5m"        # порожньо = 1h. "5m" для відладки
 ```
 
-### `config/settings.yaml`
+### `config/settings.yaml` — глобальні параметри
 
 ```yaml
 capture:
   first_party_only: true
-  allowed_extra_hosts:          # додаткові першопартійні домени
-    - api.your-site.com
+  allowed_extra_hosts:
+    - api.your-site.com   # першопартійний API на окремому домені
 
 rps_test:
   slo_p95_ms: 3000
   slo_error_rate: 0.01
-  stress_steps: [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 100]
-  step_duration: "2m"
-  stability_ratio: 0.65
-  stability_duration: "10m"
-  soak_duration: "1h"
-  soak_retry_ratio: 0.80
-  soak_max_retries: 3
-  peak_burst_ratio: 0.90
-  peak_burst_duration: "5m"
   vus_per_rps: 5
   max_vus: 500
-  auto_continue: true
 ```
+
+## Структура проекту
+
+```
+k6-load-agent/
+├── config/
+│   ├── targets.yaml          # ← твій файл (не в git, з targets.example.yaml)
+│   ├── targets.example.yaml  # шаблон з прикладами
+│   ├── settings.yaml         # SLO, VU-параметри
+│   ├── session.yaml          # стан поточної сесії (max_rps тощо)
+│   └── phases/               # тривалості і коефіцієнти кожної фази
+│
+├── scripts/
+│   ├── rps-runner.mjs        # головний оркестратор 4 фаз
+│   ├── capturer.mjs          # Playwright: захоплює під-запити сторінок
+│   ├── script-generator.mjs  # генерує k6-скрипти
+│   ├── planner.mjs           # завантажує і мержить всі конфіги
+│   └── analyzer.mjs          # rps-summary.json → analysis.json
+│
+├── reporter/
+│   └── build-report.mjs      # генерує самодостатній HTML-звіт
+│
+├── src/
+│   ├── lib/                  # хелпери для k6-скриптів
+│   ├── captures/             # бандли під-запитів (git-ignored)
+│   └── scenarios/            # згенеровані k6-скрипти (git-ignored)
+│
+├── results/<runId>/          # сирі дані прогонів (git-ignored)
+├── reports/<runId>/          # HTML-звіти (git-ignored)
+└── .claude/commands/         # slash-команди для Claude Code
+```
+
+## Slash-команди (Claude Code)
+
+| Команда | Дія |
+|---------|-----|
+| `/rps` | Повний 4-фазний цикл |
+| `/stress` | Тільки Phase 1 — знайти MAX_RPS |
+| `/stability` | Тільки Phase 2 — підтвердити STABLE_RPS |
+| `/soak` | Тільки Phase 3 — тривала перевірка |
+| `/peak` | Тільки Phase 4 — пікове навантаження |
+| `/rps-capture` | Захопити під-запити сторінок |
+| `/rps-report` | Згенерувати звіт з існуючих результатів |
 
 ## Безпека
 
 - Тестувати лише власні/дозволені цілі
-- Секрети — виключно через ENV-змінні; ніколи не логувати токени
+- Секрети — виключно через ENV; ніколи не логувати токени у звіти
 - Не запускати важке навантаження на production без окремого підтвердження
-- Сторонні хости фільтруються (`capture.first_party_only`), позначаються у звіті
+- Сторонні хости фільтруються (`first_party_only: true`)
 
 ## Залежності
 
-| Пакет | Версія | Призначення |
-|-------|--------|-------------|
-| [k6](https://k6.io) | v1.3.0+ | Рушій нагрузочного тестування |
-| [playwright](https://playwright.dev) | ^1.40 | Headless браузер для захоплення |
-| [js-yaml](https://github.com/nodeca/js-yaml) | ^4.1 | Парсинг YAML-конфігів |
+| Пакет | Призначення |
+|-------|-------------|
+| [k6](https://k6.io) v1.3.0+ | Рушій навантажувального тестування |
+| [Playwright](https://playwright.dev) ^1.40 | Headless Chromium для захоплення |
+| [js-yaml](https://github.com/nodeca/js-yaml) ^4.1 | Парсинг YAML |

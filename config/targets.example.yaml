@@ -1,0 +1,56 @@
+# ───────────────────────────────────────────────────────────────────────────
+#  ПРИКЛАД конфігурації цілей.
+#  Скопіюй у config/targets.yaml і заповни своїми даними.
+#  targets.yaml додано до .gitignore — реальні URL не потраплять у репозиторій.
+# ───────────────────────────────────────────────────────────────────────────
+
+defaults:
+  base_url: "https://www.your-site.com"
+  auth:
+    type: none          # none | bearer | basic | api_key
+
+# SLO: P95 ≤ 3 секунди, помилки < 1%
+slo:
+  http_req_duration_p95_ms: 3000
+  http_req_duration_p99_ms: 6000
+  error_rate_max: 0.01
+
+# ── Рівень A: фронтові сторінки ─────────────────────────────────────────────
+# За замовчуванням тестуються тільки сторінки.
+# Кожна ітерація = один повний захід на сторінку з усіма під-запитами.
+# stress_start_rps: з якого RPS починати стрес (замість steps[0])
+pages:
+  - name: home
+    url: https://www.your-site.com/
+    description: "Головна сторінка"
+    stress_start_rps: 8
+
+  - name: category
+    url: https://www.your-site.com/category/example
+    description: "Сторінка категорії"
+    stress_start_rps: 8
+
+  - name: product
+    url: https://www.your-site.com/product/example-product-slug
+    description: "Сторінка продукту"
+    stress_start_rps: 8
+
+# ── Рівень B: ізольовані API-ендпоінти ──────────────────────────────────────
+# Тестуються тільки коли явно запитано (/rps --endpoints або /stress --endpoints-only).
+# kind: read — GET-запити; write — POST/PUT/DELETE (з обережністю на prod)
+endpoints:
+  - name: categories_api
+    url: https://api.your-site.com/categories?channel=main
+    method: GET
+    kind: read
+    description: "Список категорій"
+    links_page: home
+    stress_start_rps: 16
+
+  - name: products_api
+    url: https://api.your-site.com/products?ids[]=PRODUCT-SKU-123
+    method: GET
+    kind: read
+    description: "Продукти за ID"
+    links_page: product
+    stress_start_rps: 16
