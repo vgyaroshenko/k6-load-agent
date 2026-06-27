@@ -1,0 +1,30 @@
+report:
+  default_language: uk
+  supported_languages: [uk, en, ru]
+
+capture:
+  first_party_only: true
+  allowed_extra_hosts:
+    - dev.api.k8s.construction-complete.myapp.com.ua  # первопартійний бекенд API
+  recapture: on-change
+
+output:
+  results_dir: results
+  reports_dir: reports
+
+# ── SLO та глобальні обмеження ───────────────────────────────────────────────
+rps_test:
+  # SLO: P95 ≤ 3 секунди, помилки < 1%
+  slo_p95_ms: 3000
+  slo_error_rate: 0.01
+
+  # VU pool: скільки VU виділяти на 1 RPS (з запасом)
+  vus_per_rps: 5
+  max_vus: 500
+
+  # Автоматичне продовження між фазами.
+  # Human-gate тільки якщо: 1 RPS не проходить або відповідь не 200.
+  auto_continue: true
+
+# Фазові параметри зберігаються в config/phases/*.yaml
+# Поточні override-значення сесії — в config/session.yaml

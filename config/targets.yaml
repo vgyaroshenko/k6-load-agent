@@ -1,0 +1,52 @@
+# ───────────────────────────────────────────────────────────────────────────
+#  ФАЙЛ КОНФІГУРАЦІЇ ЦІЛЕЙ
+#  pages[]     — рівень A: список сторінок (під-запити захоплюються автоматично)
+#  endpoints[] — рівень B: ізольовані API-ендпоінти (локалізація проблем бекенду)
+# ───────────────────────────────────────────────────────────────────────────
+
+defaults:
+  base_url: "https://www.dev.k8s.ibuyfireplaces.myapp.com.ua"
+  auth:
+    type: none
+
+# SLO по сценарію: P95 ≤ 3 секунди, помилки < 1%
+slo:
+  http_req_duration_p95_ms: 3000
+  http_req_duration_p99_ms: 6000
+  error_rate_max: 0.01
+
+# ── Рівень A: фронтові сторінки ─────────────────────────────────────────────
+# Кожна ітерація = один повний захід на сторінку з усіма під-запитами.
+pages:
+  - name: home
+    url: https://www.dev.k8s.ibuyfireplaces.myapp.com.ua/
+    description: "Головна сторінка (64 під-запити)"
+    stress_start_rps: 8
+
+  - name: category_chimney
+    url: https://www.dev.k8s.ibuyfireplaces.myapp.com.ua/category/chimney
+    description: "Категорія Chimney (88 під-запитів)"
+    stress_start_rps: 8
+
+  - name: product_duravent
+    url: https://www.dev.k8s.ibuyfireplaces.myapp.com.ua/product/duravent-10dca-is-attic-insulation-shield
+    description: "Сторінка продукту DuraVent (101 під-запит)"
+    stress_start_rps: 8
+
+# ── Рівень B: ізольовані API-ендпоінти ──────────────────────────────────────
+endpoints:
+  - name: categories_channel
+    url: https://dev.api.k8s.construction-complete.myapp.com.ua/categories/channel/ibuyfireplaces
+    method: GET
+    kind: read
+    description: "Список категорій для каналу ibuyfireplaces"
+    links_page: home
+    stress_start_rps: 16
+
+  - name: products_all
+    url: "https://dev.api.k8s.construction-complete.myapp.com.ua/products/all?channel=ibuyfireplaces&ids%5B%5D=DRV-10DCA-IS"
+    method: GET
+    kind: read
+    description: "Продукти за ID (потребує channel + ids[])"
+    links_page: product_duravent
+    stress_start_rps: 16

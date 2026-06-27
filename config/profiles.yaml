@@ -1,0 +1,41 @@
+# Профили нагрузки по типам тестов. Применяются и к pages (итерация = заход на
+# страницу со всем bundle под-запросов), и к endpoints (итерация = один запрос).
+
+smoke:
+  executor: constant-vus
+  vus: 3
+  duration: 30s
+
+load:
+  read:
+    executor: ramping-vus
+    stages:
+      - { duration: 2m, target: 50 }
+      - { duration: 5m, target: 50 }
+      - { duration: 2m, target: 0 }
+  write:                                   # для записи честнее arrival-rate
+    executor: constant-arrival-rate
+    rate: 50
+    timeUnit: 1s
+    duration: 7m
+    preAllocatedVUs: 50
+    maxVUs: 150
+
+stress:
+  executor: ramping-vus
+  stages:
+    - { duration: 2m, target: 100 }
+    - { duration: 3m, target: 200 }
+    - { duration: 2m, target: 300 }
+    - { duration: 2m, target: 0 }
+
+spike:
+  executor: ramping-arrival-rate
+  startRate: 10
+  timeUnit: 1s
+  preAllocatedVUs: 50
+  maxVUs: 500
+  stages:
+    - { duration: 1m, target: 10 }
+    - { duration: 30s, target: 300 }
+    - { duration: 1m, target: 10 }

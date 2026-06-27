@@ -1,0 +1,32 @@
+# Node
+node_modules/
+
+# Runtime artifacts — генеруються під час роботи
+results/
+reports/
+baselines/
+
+# Захоплені під-запити — містять URL конкретного середовища
+src/captures/
+
+# Згенеровані k6-скрипти — відтворюються через `npm run generate`
+src/scenarios/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/settings.json
+.idea/
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# Env
+.env
+.env.local
+*.env
+
+# Logs
+*.log

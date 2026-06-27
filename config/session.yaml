@@ -1,0 +1,20 @@
+# Поточний контекст тестової сесії
+# Заповнюється після /stress або вручну перед запуском фаз 2-4.
+# Порожнє значення = автоматичний розрахунок.
+#
+# Пріоритет: session.yaml → config/phases/*.yaml → settings.yaml
+
+stress:
+  max_rps: 2          # заповнює runner після стрес-тесту
+
+stability:
+  rps:               # порожньо = ratio × max_rps
+  duration:     # порожньо = з phases/stability.yaml. Для відладки: "2m"
+
+soak:
+  rps:               # порожньо = rps зі stability
+  duration:     # порожньо = з phases/soak.yaml ("1h"). Для відладки: "5m"
+
+peak:
+  rps:               # порожньо = ratio × max_rps
+  duration:     # порожньо = з phases/peak.yaml. Для відладки: "2m"

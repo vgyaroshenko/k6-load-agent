@@ -1,0 +1,18 @@
+{
+  "name": "k6-load-agent",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Autonomous k6 load testing system",
+  "scripts": {
+    "capture": "node scripts/capturer.mjs",
+    "generate": "node scripts/script-generator.mjs",
+    "rps": "node scripts/rps-runner.mjs",
+    "analyze": "node scripts/analyzer.mjs",
+    "report": "node reporter/build-report.mjs",
+    "plan": "node scripts/planner.mjs"
+  },
+  "dependencies": {
+    "js-yaml": "^4.1.0",
+    "playwright": "^1.40.0"
+  }
+}
