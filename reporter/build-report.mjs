@@ -9,6 +9,7 @@ import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { execSync } from 'child_process';
 import yaml from 'js-yaml';
+import { formatDurationUk } from '../scripts/duration-format.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -73,19 +74,24 @@ function fmt(val, unit = '') {
 
 // ── HTML generation ────────────────────────────────────────────────────────────
 
-function renderTargetSection(t, slo) {
+function renderTargetSection(t, slo, hasPageMatrix, durations) {
+  const stabilityDur = formatDurationUk(durations?.stability);
+  const soakDur      = formatDurationUk(durations?.soak);
+  const peakDur      = formatDurationUk(durations?.peak_burst);
+  const stepDur      = formatDurationUk(durations?.stress_step);
   const cid = `chart-${t.name.replace(/\W/g, '_')}`;
   const chartData = JSON.stringify(t.stress_ramp || []);
   const rampRows = (t.stress_ramp || []).map(s => `
-    <tr class="${s.pass ? 'row-pass' : 'row-fail'}">
+    <tr class="${s.vu_starved ? 'row-warn' : (s.pass ? 'row-pass' : 'row-fail')}">
       <td>${s.rps}</td>
       <td>${fmt(s.p95_ms, 'ms')}</td>
       <td>${fmt(s.error_rate, '%')}</td>
-      <td>${passIcon(s.pass)}</td>
+      <td>${s.vu_starved ? '<span style="color:var(--warn);font-weight:700">⚠ недостовірно (VU-STARVED)</span>' : passIcon(s.pass)}</td>
     </tr>`).join('');
 
-  const levelLabel = t.level === 'page' ? 'Сторінка (Level A)' : 'API-ендпоінт (Level B)';
-  const levelColor = t.level === 'page' ? '#0557A3' : '#6D28D9';
+  const isPages = t.level === 'pages' || t.level === 'page';
+  const levelLabel = isPages ? 'Сторінки (Level A)' : 'API-ендпоінт (Level B)';
+  const levelColor = isPages ? '#0557A3' : '#6D28D9';
   const gradeStripColor = { excellent:'#0A7A45', good:'#0557A3', fair:'#B06A00', poor:'#C0392B', critical:'#7B1A1A', mixed:'#5A6E85', unknown:'#5A6E85' }[t.grade] || '#5A6E85';
 
   return `
@@ -101,12 +107,12 @@ function renderTargetSection(t, slo) {
       <div class="kpi" style="border-left-color:${gradeStripColor}">
         <div class="kpi-label">MAX RPS</div>
         <div class="kpi-val" style="color:${t.max_rps > 0 ? 'var(--text)' : 'var(--fail)'}">${t.max_rps ?? '—'}</div>
-        <div class="kpi-hint">«стеля» сервера</div>
+        <div class="kpi-hint">${t.page_count > 1 ? `«стеля» сайту загалом — розподілено між ${t.page_count} сторінками` : '«стеля» сервера'}</div>
       </div>
       <div class="kpi" style="border-left-color:var(--accent)">
         <div class="kpi-label">STABLE RPS</div>
         <div class="kpi-val">${t.stable_rps ?? '—'}</div>
-        <div class="kpi-hint">рекомендований ліміт</div>
+        <div class="kpi-hint">рекомендований ліміт (сайт загалом)</div>
       </div>
       ${t.stability ? `
       <div class="kpi" style="border-left-color:${t.stability.pass ? 'var(--pass)' : 'var(--fail)'}">
@@ -114,24 +120,39 @@ function renderTargetSection(t, slo) {
         <div class="kpi-val" style="font-size:18px">${fmt(t.stability.p95_ms, 'ms')}</div>
         <div class="kpi-hint">${passIcon(t.stability.pass)}</div>
       </div>` : ''}
-      ${t.soak ? `
+      ${t.soak?.skipped ? `
+      <div class="kpi" style="border-left-color:var(--muted)">
+        <div class="kpi-label">Soak (${soakDur})</div>
+        <div class="kpi-val" style="font-size:14px;color:var(--muted)">SKIPPED</div>
+        <div class="kpi-hint">--quick режим</div>
+      </div>` : t.soak ? `
       <div class="kpi" style="border-left-color:${t.soak.passed ? 'var(--pass)' : 'var(--fail)'}">
-        <div class="kpi-label">Soak (1 год)</div>
+        <div class="kpi-label">Soak (${soakDur})</div>
         <div class="kpi-val" style="font-size:20px">${t.soak.passed ? '✓' : '✗'}</div>
         <div class="kpi-hint">${t.soak.attempts} спроб${t.soak.attempts !== 1 ? 'и' : 'а'}</div>
       </div>` : ''}
-      ${t.peak_burst ? `
+      ${t.peak_burst?.skipped ? `
+      <div class="kpi" style="border-left-color:var(--muted)">
+        <div class="kpi-label">Peak P95</div>
+        <div class="kpi-val" style="font-size:14px;color:var(--muted)">SKIPPED</div>
+        <div class="kpi-hint">--quick режим</div>
+      </div>` : t.peak_burst ? `
       <div class="kpi" style="border-left-color:${t.peak_burst.pass ? 'var(--pass)' : 'var(--fail)'}">
         <div class="kpi-label">Peak P95</div>
         <div class="kpi-val" style="font-size:18px">${fmt(t.peak_burst.p95_ms, 'ms')}</div>
-        <div class="kpi-hint">при ${t.peak_burst.rps} RPS</div>
+        <div class="kpi-hint">при ${t.peak_burst.rps} RPS загалом</div>
       </div>` : ''}
     </div>
+
+    ${isPages && hasPageMatrix ? `
+    <div class="explain">
+      <strong>MAX RPS і STABLE RPS вище — це сумарне навантаження на весь сайт</strong>, розподілене між ${t.page_count} сторінками (по одному запиту на сторінку за раз, навантаження йде по колу). Яка саме сторінка почала деградувати першою і на якому рівні навантаження — у розділі <a href="#section-page-matrix">«Матриця сторінок»</a> нижче.
+    </div>` : ''}
 
     <div class="chart-wrap">
       <div class="chart-title">Стрес-тест: деградація P95 при зростанні RPS</div>
       <div style="color:var(--muted);font-size:11px;margin-bottom:8px">
-        Кожна точка — 2 хв при фіксованому RPS.
+        Кожна точка — ${stepDur} при фіксованому RPS.
         <span style="color:var(--pass)">●</span> в межах SLO &nbsp;
         <span style="color:var(--fail)">●</span> перевищення &nbsp;
         <span style="color:var(--warn)">- -</span> ліміт P95 = ${slo.p95_ms} мс
@@ -152,8 +173,8 @@ function renderTargetSection(t, slo) {
 
     ${t.stability ? `
     <div class="phase">
-      <div class="phase-hd"><div class="phase-num">2</div><div class="phase-name">Stability — ${t.stability.rps} RPS, 10 хв</div></div>
-      <div class="phase-desc">Підтверджуємо стабільну роботу при рекомендованому навантаженні. 10 хвилин — мінімум для виявлення нестабільності.</div>
+      <div class="phase-hd"><div class="phase-num">2</div><div class="phase-name">Stability — ${t.stability.rps} RPS, ${stabilityDur}</div></div>
+      <div class="phase-desc">Підтверджуємо стабільну роботу при рекомендованому навантаженні. ${stabilityDur} — мінімум для виявлення нестабільності.</div>
       <div class="phase-metrics">
         <div class="pm-item"><div class="pm-lbl">P95</div><div class="pm-val">${fmt(t.stability.p95_ms, 'ms')}</div></div>
         <div class="pm-item"><div class="pm-lbl">Помилки</div><div class="pm-val">${fmt(t.stability.error_rate, '%')}</div></div>
@@ -161,9 +182,13 @@ function renderTargetSection(t, slo) {
       </div>
     </div>` : ''}
 
-    ${t.soak ? `
+    ${t.soak?.skipped ? `
     <div class="phase">
-      <div class="phase-hd"><div class="phase-num">3</div><div class="phase-name">Soak — 1 година витривалості</div></div>
+      <div class="phase-hd"><div class="phase-num">3</div><div class="phase-name">Soak — ${soakDur} витривалості</div></div>
+      <div class="phase-desc" style="color:var(--muted)">Пропущено (--quick режим) — витривалість при тривалому навантаженні не перевірялась.</div>
+    </div>` : t.soak ? `
+    <div class="phase">
+      <div class="phase-hd"><div class="phase-num">3</div><div class="phase-name">Soak — ${soakDur} витривалості</div></div>
       <div class="phase-desc">Виявляє витоки пам'яті, накопичення з'єднань, деградацію БД — проблеми, що проявляються лише при тривалому навантаженні.</div>
       <div class="phase-metrics">
         <div class="pm-item"><div class="pm-lbl">Спроби</div><div class="pm-val">${t.soak.attempts}</div></div>
@@ -173,16 +198,83 @@ function renderTargetSection(t, slo) {
       </div>
     </div>` : ''}
 
-    ${t.peak_burst ? `
+    ${t.peak_burst?.skipped ? `
     <div class="phase">
-      <div class="phase-hd"><div class="phase-num">4</div><div class="phase-name">Peak Burst — ${t.peak_burst.rps} RPS, 5 хв</div></div>
-      <div class="phase-desc">Моделювання «чорної п'ятниці». 90% від MAX RPS на 5 хвилин — перевірка здатності витримувати короткі піки.</div>
+      <div class="phase-hd"><div class="phase-num">4</div><div class="phase-name">Peak Burst — пікове навантаження</div></div>
+      <div class="phase-desc" style="color:var(--muted)">Пропущено (--quick режим) — коротке пікове навантаження не перевірялось.</div>
+    </div>` : t.peak_burst ? `
+    <div class="phase">
+      <div class="phase-hd"><div class="phase-num">4</div><div class="phase-name">Peak Burst — ${t.peak_burst.rps} RPS, ${peakDur}</div></div>
+      <div class="phase-desc">Моделювання «чорної п'ятниці». 90% від MAX RPS на ${peakDur} — перевірка здатності витримувати короткі піки.</div>
       <div class="phase-metrics">
         <div class="pm-item"><div class="pm-lbl">P95</div><div class="pm-val">${fmt(t.peak_burst.p95_ms, 'ms')}</div></div>
         <div class="pm-item"><div class="pm-lbl">Помилки</div><div class="pm-val">${fmt(t.peak_burst.error_rate, '%')}</div></div>
         <div class="pm-item"><div class="pm-lbl">Результат</div><div class="pm-val">${passIcon(t.peak_burst.pass)}</div></div>
       </div>
     </div>` : ''}
+  </div>
+</div>`;
+}
+
+const SEVERITY_COLOR = { 0: 'var(--pass)', 1: 'var(--pass)', 2: 'var(--warn)', 3: 'var(--fail)', 4: 'var(--fail)' };
+
+function renderPageMatrix(pageMatrix, slo) {
+  if (!pageMatrix || !pageMatrix.rows?.length) return '';
+
+  const steps = pageMatrix.rps_steps;
+  const headCols = steps.map(rps => `<th>P95 @ ${rps} RPS</th>`).join('');
+
+  const rows = pageMatrix.rows.map(r => {
+    const byRps = new Map(r.per_rps.map(p => [p.rps, p]));
+    const cells = steps.map(rps => {
+      const p = byRps.get(rps);
+      const p95 = p?.p95_ms;
+      const cls = p95 == null ? '' : (p95 <= (slo.p95_ms ?? 3000) ? 'row-pass' : 'row-fail');
+      return `<td class="${cls}">${fmt(p95, 'ms')}</td>`;
+    }).join('');
+    const color = SEVERITY_COLOR[r.severity] || 'var(--muted)';
+    return `
+    <tr>
+      <td><code style="font-size:12px">${r.url ?? r.name}</code></td>
+      <td>${r.type}</td>
+      ${cells}
+      <td>${fmt(r.worst_ttfb_p95_ms, 'ms')}</td>
+      <td style="color:${color};font-weight:700">${r.verdict}</td>
+    </tr>`;
+  }).join('');
+
+  return `
+<div class="card" id="section-page-matrix">
+  <div class="card-head"><h2>Матриця сторінок (P95 по RPS)</h2></div>
+  <div class="card-body">
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
+      Порівняння P95 головного запиту кожної сторінки на різних рівнях RPS (кроки стрес-тесту). Колонка TTFB — час до першого байта відповіді, взятий саме на тому кроці RPS, де загальний P95 цієї сторінки був найгіршим (не завжди це найвищий протестований RPS) — щоб показати, з чого переважно складається найгірший випадок: очікування сервера чи передача даних.
+    </div>
+    <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>URL</th><th>Тип сторінки</th>${headCols}<th>TTFB P95 (найгірший)</th><th>Висновок</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    </div>
+  </div>
+</div>`;
+}
+
+function renderNarrativeSummary(summary) {
+  if (!summary) return '';
+  const rankingHtml = summary.ranking?.length
+    ? `<ol style="margin:10px 0 0 18px;padding:0;line-height:1.9;font-size:13px;color:var(--text)">
+        ${summary.ranking.map(line => `<li>${line.replace(/^\d+\.\s*/, '')}</li>`).join('')}
+      </ol>` : '';
+
+  return `
+<div class="card" id="section-narrative">
+  <div class="card-head"><h2>Резюме результатів</h2></div>
+  <div class="card-body">
+    <p style="font-size:13px;line-height:1.7;color:var(--text)">${summary.overview}</p>
+    ${summary.root_cause ? `<div class="explain" style="margin-top:12px">${summary.root_cause}</div>` : ''}
+    ${rankingHtml}
+    <p style="font-size:13px;line-height:1.7;color:var(--text);margin-top:12px"><strong>Висновок:</strong> ${summary.final_note}</p>
   </div>
 </div>`;
 }
@@ -222,8 +314,12 @@ function generateHtml(analysis, options = {}) {
     `<a class="sb-link" href="#target-${t.name}">${t.name}<small>${t.level === 'page' ? 'Сторінка' : 'API'}</small></a>`
   ).join('');
 
-  const targetSections = targets.map(t => renderTargetSection(t, slo)).join('\n');
+  const hasPageMatrix = !!(analysis.page_matrix?.rows?.length);
+  const durations = analysis.durations;
+  const targetSections = targets.map(t => renderTargetSection(t, slo, hasPageMatrix, durations)).join('\n');
   const recsHtml = renderRecommendations(analysis.recommendations);
+  const narrativeHtml = renderNarrativeSummary(analysis.narrative_summary);
+  const pageMatrixHtml = renderPageMatrix(analysis.page_matrix, slo);
 
   const bottleneck = analysis.bottleneck;
   const bottleneckHtml = bottleneck ? `
@@ -323,6 +419,7 @@ th{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;c
 td{padding:8px 10px;border-bottom:1px solid var(--faint);font-size:13px;font-variant-numeric:tabular-nums}
 .row-pass td{background:#FAFFFE}
 .row-fail td{background:#FFFAFA}
+.row-warn td{background:var(--warn-bg)}
 tr:last-child td{border-bottom:none}
 .explain{background:var(--accent-lt);border-left:3px solid var(--accent);border-radius:0 var(--radius) var(--radius) 0;padding:12px 16px;font-size:13px;color:#0D3E78;line-height:1.65;margin-bottom:16px}
 .phase-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}
@@ -365,6 +462,8 @@ details summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--text);
     <div class="sb-box">
       <div class="sb-label">Зміст</div>
       <a class="sb-link" href="#section-methodology">Методологія</a>
+      ${analysis.narrative_summary ? '<a class="sb-link" href="#section-narrative">Резюме результатів</a>' : ''}
+      ${analysis.page_matrix ? '<a class="sb-link" href="#section-page-matrix">Матриця сторінок</a>' : ''}
       <a class="sb-link" href="#section-bottleneck">Вузьке місце</a>
     </div>
     <div class="sb-box">
@@ -385,14 +484,18 @@ details summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--text);
           <strong>4-фазне RPS-тестування</strong> знаходить реальну «стелю» продуктивності — не просто перевіряє, чи витримує система одного користувача, а визначає максимально допустиме навантаження та підтверджує стабільність при тривалій роботі.
         </div>
         <div class="phase-grid">
-          <div class="phase"><div class="phase-hd"><div class="phase-num">1</div><div class="phase-name">Стрес-тест — знаходимо стелю</div></div><div class="phase-desc">Поступово збільшуємо RPS: 1→2→4→8→12→16… кожні 2 хвилини. Фіксуємо точку, де P95 перевищує ${slo.p95_ms}&thinsp;мс або помилки перевищують ${(slo.error_rate * 100).toFixed(1)}%. Попередній рівень — <strong>MAX&nbsp;RPS</strong>.</div></div>
-          <div class="phase"><div class="phase-hd"><div class="phase-num">2</div><div class="phase-name">Stability — підтверджуємо стабільність</div></div><div class="phase-desc">65% від MAX&nbsp;RPS протягом 10 хвилин. Підтверджує стабільну роботу без деградації. Результат — <strong>STABLE&nbsp;RPS</strong>.</div></div>
-          <div class="phase"><div class="phase-hd"><div class="phase-num">3</div><div class="phase-name">Soak — витривалість 1 година</div></div><div class="phase-desc">Те саме навантаження, але 1 годину. Виявляє витоки пам'яті, накопичення з'єднань, деградацію бази даних.</div></div>
-          <div class="phase"><div class="phase-hd"><div class="phase-num">4</div><div class="phase-name">Peak Burst — пікове навантаження</div></div><div class="phase-desc">90% від MAX&nbsp;RPS протягом 5 хвилин. Моделює «чорну п'ятницю» або раптовий наплив трафіку.</div></div>
+          <div class="phase"><div class="phase-hd"><div class="phase-num">1</div><div class="phase-name">Стрес-тест — знаходимо стелю</div></div><div class="phase-desc">Поступово збільшуємо RPS: 1→2→4→8→12→16… кожні ${formatDurationUk(durations?.stress_step)}. Фіксуємо точку, де P95 перевищує ${slo.p95_ms}&thinsp;мс або помилки перевищують ${(slo.error_rate * 100).toFixed(1)}%. Попередній рівень — <strong>MAX&nbsp;RPS</strong>.</div></div>
+          <div class="phase"><div class="phase-hd"><div class="phase-num">2</div><div class="phase-name">Stability — підтверджуємо стабільність</div></div><div class="phase-desc">65% від MAX&nbsp;RPS протягом ${formatDurationUk(durations?.stability)}. Підтверджує стабільну роботу без деградації. Результат — <strong>STABLE&nbsp;RPS</strong>.</div></div>
+          <div class="phase"><div class="phase-hd"><div class="phase-num">3</div><div class="phase-name">Soak — витривалість ${formatDurationUk(durations?.soak)}</div></div><div class="phase-desc">Те саме навантаження, але ${formatDurationUk(durations?.soak)}. Виявляє витоки пам'яті, накопичення з'єднань, деградацію бази даних.</div></div>
+          <div class="phase"><div class="phase-hd"><div class="phase-num">4</div><div class="phase-name">Peak Burst — пікове навантаження</div></div><div class="phase-desc">90% від MAX&nbsp;RPS протягом ${formatDurationUk(durations?.peak_burst)}. Моделює «чорну п'ятницю» або раптовий наплив трафіку.</div></div>
         </div>
         <div style="font-size:12px;color:var(--muted)"><strong style="color:var(--text)">SLO (Service Level Objective)</strong> — узгоджені ліміти: P95 &le; ${slo.p95_ms}&thinsp;мс, помилки &lt; ${(slo.error_rate * 100).toFixed(1)}%.</div>
       </div>
     </div>
+
+    ${narrativeHtml}
+
+    ${pageMatrixHtml}
 
     <div id="section-bottleneck">${bottleneckHtml}</div>
 
@@ -405,9 +508,10 @@ details summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--text);
         <div style="margin-top:16px;background:var(--faint);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;font-size:13px">
           <strong>Що ці результати означають для бізнесу:</strong>
           <ul style="margin-top:8px;padding-left:18px;line-height:2;color:var(--muted)">
-            <li><strong style="color:var(--text)">STABLE RPS</strong> — максимальне навантаження для комфортної роботи без деградації. Орієнтир для планування ресурсів.</li>
-            <li><strong style="color:var(--text)">MAX RPS</strong> — абсолютна «стеля». Вище цього — P95 перевищує ${slo.p95_ms}&thinsp;мс або з'являються помилки.</li>
+            <li><strong style="color:var(--text)">STABLE RPS</strong> — сумарне навантаження на весь сайт для комфортної роботи без деградації. Орієнтир для планування ресурсів.</li>
+            <li><strong style="color:var(--text)">MAX RPS</strong> — абсолютна «стеля» сайту загалом. Вище цього — P95 перевищує ${slo.p95_ms}&thinsp;мс або з'являються помилки.</li>
             <li>При маркетингових кампаніях понад STABLE&nbsp;RPS — рекомендуємо масштабування або CDN.</li>
+            <li>Яка конкретна сторінка деградує першою — у розділі «Матриця сторінок».</li>
           </ul>
         </div>
       </div>

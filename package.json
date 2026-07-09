@@ -4,6 +4,7 @@
   "type": "module",
   "description": "Autonomous k6 load testing system",
   "scripts": {
+    "site": "node scripts/use-site.mjs",
     "capture": "node scripts/capturer.mjs",
     "generate": "node scripts/script-generator.mjs",
     "rps": "node scripts/rps-runner.mjs",

@@ -1,5 +1,4 @@
-import { readFile, writeFile, mkdir } from 'fs/promises';
-import { existsSync } from 'fs';
+import { writeFile, mkdir } from 'fs/promises';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
@@ -17,62 +16,76 @@ async function validateScript(scriptPath) {
 }
 
 // ── Combined pages script (Level A) ─────────────────────────────────────────
-// All pages run as parallel constant-arrival-rate scenarios in one k6 process.
-// At TARGET_RPS=N each page gets N iterations/sec simultaneously.
-function generatePagesCombinedScript(pages, bundles, slo) {
+// TARGET_RPS is the TOTAL load across the whole site, split evenly into one
+// constant-arrival-rate scenario per page (rate = TARGET_RPS / pageCount).
+// Each iteration is ONE plain request to that page's own URL — no
+// sub-resource replay, no batching. This mirrors the proven, low-risk
+// round-robin approach (one visit at a time, load spread across pages)
+// instead of hitting every page's full asset waterfall at the full
+// configured RPS simultaneously — the latter multiplies real load by the
+// page count and can look like a flood to a target's WAF/rate-limiter.
+// Using separate scenarios (rather than an __ITER-based round-robin inside
+// one shared function) means each page's share of the rate is delivered by
+// k6's own executor scheduling, not by per-VU iteration counters — so it
+// doesn't skew toward whichever page happens to load fastest.
+function generatePagesCombinedScript(pages, slo) {
   const p95 = slo.http_req_duration_p95_ms ?? 3000;
   const errRate = slo.error_rate_max ?? 0.01;
 
-  const scenarioEntries = pages.map(p => {
-    const subCount = bundles[p.name]?.requests?.length ?? 0;
-    return `
+  const scenarioEntries = pages.map(p => `
     ${p.name}: {
       executor: 'constant-arrival-rate',
-      rate: TARGET_RPS,
+      rate: PER_PAGE_RPS,
       timeUnit: '1s',
       duration: DURATION,
       preAllocatedVUs: PRE_VUS,
       maxVUs: MAX_VUS,
       exec: 'run_${p.name}',
-      // Note: each iteration = ${subCount} HTTP sub-requests to server
-    },`;
-  }).join('');
+    },`).join('');
 
-  const execFunctions = pages.map(p => {
-    const reqs = (bundles[p.name]?.requests || []).map((req, i) => {
-      const method = req.method.toUpperCase();
-      const url = JSON.stringify(req.url);
-      const tag = `{ tags: { page: '${p.name}', r: '${i}' }, timeout: '10s' }`;
-      if (method === 'GET' || method === 'HEAD') {
-        return `    http.get(${url}, ${tag});`;
-      }
-      const body = req.body ? JSON.stringify(req.body) : 'null';
-      return `    http.${method.toLowerCase()}(${url}, ${body}, ${tag});`;
-    });
-    const subCount = reqs.length;
-    return `
-// ${p.name} — ${subCount} sub-requests per iteration
+  // Per-page Trends — used by the report to build a P95/TTFB comparison
+  // matrix per page across RPS steps.
+  const trendDecls = pages.map(p =>
+    `  ${p.name}: { duration: new Trend('pg_${p.name}_duration'), ttfb: new Trend('pg_${p.name}_ttfb') },`
+  ).join('\n');
+
+  const execFunctions = pages.map(p => `
 export function run_${p.name}() {
-  group('${p.name}', () => {
-${reqs.join('\n')}
-  });
-}`;
-  }).join('\n');
+  const res = http.get(${JSON.stringify(p.url)}, { tags: { page: '${p.name}' }, timeout: '10s' });
+  pageTrends.${p.name}.duration.add(res.timings.duration);
+  pageTrends.${p.name}.ttfb.add(res.timings.waiting);
+  check(res, { '${p.name}: 2xx/3xx': (r) => r.status >= 200 && r.status < 400 });
+}`).join('\n');
 
   const pageNames = pages.map(p => `'${p.name}'`).join(', ');
+  const pageCount = pages.length;
 
   return `// Auto-generated — DO NOT EDIT
 // Pages under test: ${pageNames}
-// All pages run simultaneously at the same TARGET_RPS.
+// TARGET_RPS is the TOTAL combined load, split evenly across ${pageCount} pages —
+// one plain request per page per iteration (no sub-resources/batching).
 
 import http from 'k6/http';
-import { group } from 'k6';
+import { check } from 'k6';
+import { Trend } from 'k6/metrics';
 import { handleSummary } from '../../src/summary/handleSummary.js';
 
-const TARGET_RPS = parseInt(__ENV.TARGET_RPS || '1');
-const DURATION   = __ENV.DURATION || '2m';
-const PRE_VUS    = Math.max(5,  parseInt(__ENV.PREALLOCATED_VUS || String(Math.ceil(TARGET_RPS * 3))));
-const MAX_VUS    = Math.max(20, parseInt(__ENV.MAX_VUS           || String(Math.ceil(TARGET_RPS * 10))));
+const pageTrends = {
+${trendDecls}
+};
+
+const TARGET_RPS  = parseInt(__ENV.TARGET_RPS || '1');
+const DURATION    = __ENV.DURATION || '2m';
+const PAGE_COUNT  = ${pageCount};
+// k6's constant-arrival-rate "rate" must be an integer — at low TARGET_RPS
+// (below PAGE_COUNT) an even split would round to 0, so floor at 1/page.
+// This means very low ladder steps deliver slightly more total load than
+// TARGET_RPS implies (e.g. TARGET_RPS=1 still sends 1 req/s to EACH page);
+// that's an accepted granularity tradeoff of dividing a small integer across
+// several scenarios, not a bug.
+const PER_PAGE_RPS = Math.max(1, Math.round(TARGET_RPS / PAGE_COUNT));
+const PRE_VUS     = Math.max(5,  parseInt(__ENV.PREALLOCATED_VUS || String(Math.ceil(TARGET_RPS * 3))));
+const MAX_VUS     = Math.max(20, parseInt(__ENV.MAX_VUS           || String(Math.ceil(TARGET_RPS * 10))));
 
 export const options = {
   scenarios: {${scenarioEntries}
@@ -179,27 +192,15 @@ export async function generateRpsScripts() {
   }
 
   // ── Level A: pages combined ──────────────────────────────────────────────
+  // No Playwright capture dependency — each page is a single plain request,
+  // its own URL from targets.yaml, RPS divided across all pages.
   if (pages.length > 0) {
-    const bundles = {};
-    for (const page of pages) {
-      const bundlePath = resolve(ROOT, `src/captures/${page.name}.bundle.json`);
-      if (existsSync(bundlePath)) {
-        bundles[page.name] = JSON.parse(await readFile(bundlePath, 'utf8'));
-      } else {
-        process.stderr.write(`[script-gen] WARNING: no bundle for "${page.name}" — run capturer first\n`);
-        bundles[page.name] = { requests: [] };
-      }
-    }
-
     const scriptPath = `src/scenarios/pages__combined__rps.js`;
-    const content = generatePagesCombinedScript(pages, bundles, slo);
+    const content = generatePagesCombinedScript(pages, slo);
     await writeFile(resolve(ROOT, scriptPath), content);
     const valid = await validateScript(resolve(ROOT, scriptPath));
     if (!valid) process.stderr.write(`[script-gen] WARNING: k6 inspect failed for ${scriptPath}\n`);
-    else {
-      const totalReqs = pages.reduce((s, p) => s + (bundles[p.name]?.requests?.length ?? 0), 0);
-      process.stderr.write(`[script-gen] OK: ${scriptPath} (${pages.length} pages, ${totalReqs} total sub-requests)\n`);
-    }
+    else process.stderr.write(`[script-gen] OK: ${scriptPath} (${pages.length} pages, RPS divided evenly)\n`);
     generated.push({
       name: 'pages_combined',
       level: 'pages',

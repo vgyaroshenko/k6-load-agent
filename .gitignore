@@ -9,6 +9,10 @@ baselines/
 # Конфіг цілей — містить реальні URL проекту (скопіюй з targets.example.yaml)
 config/targets.yaml
 
+# Профілі сайтів для use-site.mjs — містять реальні URL клієнтських середовищ
+config/sites/*
+!config/sites/README.md
+
 # Захоплені під-запити — містять URL конкретного середовища
 src/captures/
 

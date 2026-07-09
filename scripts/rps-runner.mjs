@@ -61,10 +61,7 @@ async function ask(question) {
  * Run k6 with a given script, RPS, and duration.
  * Returns { exitCode, summaryPath, metrics }
  */
-async function runK6(scriptPath, { rps, duration, summaryPath, runLabel, settings }) {
-  const preVus = Math.min(settings.max_vus, Math.max(10, rps * settings.vus_per_rps));
-  const maxVus = Math.min(settings.max_vus, Math.max(50, rps * settings.vus_per_rps * 3));
-
+async function runK6(scriptPath, { rps, duration, summaryPath, runLabel, preVus, maxVus }) {
   const args = [
     'run',
     '--summary-export', summaryPath,
@@ -95,6 +92,61 @@ async function runK6(scriptPath, { rps, duration, summaryPath, runLabel, setting
   });
 }
 
+// Sizes preAllocatedVUs/maxVUs for a given RPS, runs k6, and — if k6 dropped
+// iterations (couldn't allocate a VU fast enough to keep the arrival rate,
+// e.g. because iterations are heavy multi-request page replays, not one
+// lightweight call) — retries once with the VU ceiling boosted well past the
+// static formula. Without this, a client-side VU shortage can silently
+// masquerade as a target-side SLO failure. If iterations are STILL dropped
+// after the boost, `vuStarved` is set so callers can flag the result as
+// inconclusive rather than a trustworthy PASS/FAIL.
+async function runK6Scaled(scriptPath, { rps, duration, summaryPath, runLabel, settings }) {
+  const preVus = Math.min(settings.max_vus, Math.max(10, rps * settings.vus_per_rps));
+  const maxVus = Math.min(settings.max_vus, Math.max(50, rps * settings.vus_per_rps * 3));
+
+  let result = await runK6(scriptPath, { rps, duration, summaryPath, runLabel, preVus, maxVus });
+  let dropped = result.metrics?.dropped_iterations ?? 0;
+
+  if (dropped > 0 && maxVus < settings.max_vus) {
+    const boostedMaxVus = Math.min(settings.max_vus, maxVus * 4);
+    const boostedPreVus = Math.min(settings.max_vus, preVus * 4);
+    log(`   ⚠ ${dropped} ітерацій дропнуто (VU-пул ${maxVus} замалий для ваги цієї ітерації) — повтор із maxVUs=${boostedMaxVus}`);
+    const retrySummaryPath = summaryPath.replace(/\.json$/, '__vuboost.json');
+    result = await runK6(scriptPath, { rps, duration, summaryPath: retrySummaryPath, runLabel: `${runLabel}_vuboost`, preVus: boostedPreVus, maxVus: boostedMaxVus });
+    result.retried = true;
+    dropped = result.metrics?.dropped_iterations ?? 0;
+  }
+
+  result.vuStarved = dropped > 0;
+  if (result.vuStarved) {
+    log(`   ⚠ Навіть після збільшення VU лишилось ${dropped} дропнутих ітерацій — результат для RPS=${rps} може відображати обмеження тестового клієнта, а не реальну поведінку цілі.`);
+  }
+  return result;
+}
+
+// Per-page Trends are emitted by script-generator.mjs as `pg_<name>_duration`
+// / `pg_<name>_ttfb`. Scanning for the naming pattern means this works for
+// any page list without the runner needing to know the target names.
+function extractPerPageMetrics(rawMetrics) {
+  const perPage = {};
+  for (const key of Object.keys(rawMetrics || {})) {
+    const durMatch = key.match(/^pg_(.+)_duration$/);
+    const ttfbMatch = key.match(/^pg_(.+)_ttfb$/);
+    if (durMatch) {
+      const name = durMatch[1];
+      const v = rawMetrics[key]?.values ?? rawMetrics[key];
+      perPage[name] = perPage[name] || {};
+      perPage[name].duration_p95 = v?.['p(95)'] ?? null;
+    } else if (ttfbMatch) {
+      const name = ttfbMatch[1];
+      const v = rawMetrics[key]?.values ?? rawMetrics[key];
+      perPage[name] = perPage[name] || {};
+      perPage[name].ttfb_p95 = v?.['p(95)'] ?? null;
+    }
+  }
+  return Object.keys(perPage).length ? perPage : null;
+}
+
 async function readSummaryMetrics(summaryPath) {
   if (!existsSync(summaryPath)) return null;
   try {
@@ -115,17 +167,42 @@ async function readSummaryMetrics(summaryPath) {
       error_rate:  getVal('http_req_failed',   'rate'),
       iter_count:  raw.metrics?.iterations?.values?.count ?? raw.iterations?.count ?? null,
       rps_actual:  raw.metrics?.http_reqs?.values?.rate   ?? raw.http_reqs?.rate   ?? null,
+      per_page:    extractPerPageMetrics(raw.metrics),
+      dropped_iterations: getVal('dropped_iterations', 'count') ?? 0,
     };
   } catch {
     return null;
   }
 }
 
+// Aggregate http_req_duration blends the slow main-document request with
+// dozens of fast static sub-requests (CSS/JS/images) per page iteration —
+// a page can look fine in aggregate while its actual document response is
+// already near-timeout. Gate on the worst per-page main-document P95 too,
+// so a page that's really broken can't slip through a diluted average.
+function pagesSlo(metrics, settings) {
+  if (!metrics?.per_page) return { ok: true, worst: null };
+  let worst = null;
+  for (const [name, p] of Object.entries(metrics.per_page)) {
+    if (p.duration_p95 == null) continue;
+    if (!worst || p.duration_p95 > worst.duration_p95) worst = { name, duration_p95: p.duration_p95 };
+  }
+  const ok = !worst || worst.duration_p95 <= settings.slo_p95_ms;
+  return { ok, worst };
+}
+
 function sloPass(metrics, settings) {
   if (!metrics) return false;
   const p95ok = metrics.p95_ms    === null || metrics.p95_ms    <= settings.slo_p95_ms;
   const errOk = metrics.error_rate === null || metrics.error_rate <= settings.slo_error_rate;
-  return p95ok && errOk;
+  const pagesOk = pagesSlo(metrics, settings).ok;
+  return p95ok && errOk && pagesOk;
+}
+
+function pageNote(metrics, settings) {
+  const { ok, worst } = pagesSlo(metrics, settings);
+  if (ok || !worst) return '';
+  return ` — найповільніша сторінка «${worst.name}» p95=${Math.round(worst.duration_p95)}ms`;
 }
 
 function formatMetrics(metrics) {
@@ -215,23 +292,48 @@ async function runPhase(scriptInfo, runId, configs, { quick = false, phaseOnly =
 
     async function runStep(rps) {
       const summaryPath = resolve(resultsDir, `stress_rps${rps}.json`);
-      const { exitCode, metrics } = await runK6(
+      const { exitCode, metrics, vuStarved } = await runK6Scaled(
         resolve(ROOT, scriptPath),
         { rps, duration: settings.step_duration, summaryPath, runLabel: `${name}_stress_rps${rps}`, settings }
       );
       const pass = sloPass(metrics, settings);
-      log(`${pass ? '✓' : '✗'} RPS=${rps} — ${formatMetrics(metrics)} — exit=${exitCode} — ${pass ? 'PASS' : 'FAIL'}`);
-      phaseResults.stress.push({ rps, metrics, pass, exitCode });
+      const starvedNote = vuStarved ? ' ⚠ VU-STARVED (недостовірно)' : '';
+      log(`${pass ? '✓' : '✗'} RPS=${rps} — ${formatMetrics(metrics)}${pageNote(metrics, settings)} — exit=${exitCode} — ${pass ? 'PASS' : 'FAIL'}${starvedNote}`);
+      phaseResults.stress.push({ rps, metrics, pass, exitCode, vuStarved });
       return pass;
+    }
+
+    // Once the ladder brackets MAX_RPS between a confirmed PASS and the
+    // nearest confirmed FAIL, narrow that gap with a short bisection instead
+    // of just snapping to whichever stress_steps rung happened to be tested —
+    // see config/phases/stress.yaml (refine).
+    async function refineBracket(passRps, failRps) {
+      if (!settings.stress_refine || failRps - passRps <= 1) return passRps;
+      let lo = passRps, hi = failRps, iterations = 0;
+      const MAX_ITER = 8; // safety bound — real ladders never need more than ~5
+      while (hi - lo > 1 && iterations < MAX_ITER) {
+        const mid = lo + Math.round((hi - lo) / 2);
+        if (mid === lo || mid === hi) break;
+        log(`   ↳ Уточнення межі: ${lo} (PASS) < MAX_RPS < ${hi} (FAIL) → пробуємо RPS=${mid}`);
+        const pass = await runStep(mid);
+        if (pass) lo = mid; else hi = mid;
+        iterations += 1;
+      }
+      if (lo !== passRps) log(`   ↳ Уточнено: MAX_RPS = ${lo} (сходинка дала лише ${passRps}, межа — ${failRps})`);
+      return lo;
     }
 
     const startPass = await runStep(steps[safeStartIdx]);
 
     if (startPass) {
       maxRps = steps[safeStartIdx];
+      let failRps = null;
       for (const rps of steps.slice(safeStartIdx + 1)) {
         const pass = await runStep(rps);
-        if (pass) { maxRps = rps; } else { log(`\n   SLO crossed at RPS=${rps}. MAX_RPS = ${maxRps}`); break; }
+        if (pass) { maxRps = rps; } else { failRps = rps; log(`\n   SLO crossed at RPS=${rps}. MAX_RPS = ${maxRps}`); break; }
+      }
+      if (failRps !== null) {
+        maxRps = await refineBracket(maxRps, failRps);
       }
     } else {
       log(`   Start RPS=${steps[safeStartIdx]} already fails — stepping down to find MAX_RPS`);
@@ -250,14 +352,23 @@ async function runPhase(scriptInfo, runId, configs, { quick = false, phaseOnly =
           return phaseResults;
         }
       } else {
+        let failRps = steps[safeStartIdx];
         for (let i = safeStartIdx - 1; i >= 0; i--) {
           const pass = await runStep(steps[i]);
           if (pass) { maxRps = steps[i]; break; }
+          failRps = steps[i];
+        }
+        if (maxRps !== null) {
+          maxRps = await refineBracket(maxRps, failRps);
         }
       }
-      if (maxRps === null) log(`   System cannot handle any configured RPS within SLO. MAX_RPS = 0`);
+      if (maxRps === null) {
+        log(`   System cannot handle any configured RPS within SLO. MAX_RPS = 0`);
+        maxRps = 0;
+      }
     }
 
+    // Only reached from the step-up path when every configured step passed (ceiling not reached).
     if (maxRps === null) {
       log(`   All steps passed! MAX_RPS = ${steps[steps.length - 1]} (ceiling not reached)`);
       maxRps = steps[steps.length - 1];
@@ -301,13 +412,13 @@ async function runPhase(scriptInfo, runId, configs, { quick = false, phaseOnly =
     log(`   Duration: ${settings.stability_duration}`);
 
     const stabilityPath = resolve(resultsDir, 'stability.json');
-    const { exitCode: stabExit, metrics: stabMetrics } = await runK6(
+    const { exitCode: stabExit, metrics: stabMetrics, vuStarved: stabStarved } = await runK6Scaled(
       resolve(ROOT, scriptPath),
       { rps: stableRps, duration: settings.stability_duration, summaryPath: stabilityPath, runLabel: `${name}_stability`, settings }
     );
     const stabPass = sloPass(stabMetrics, settings);
-    log(`${stabPass ? '✓' : '✗'} Stability: ${formatMetrics(stabMetrics)} — exit=${stabExit}`);
-    phaseResults.stability = { rps: stableRps, metrics: stabMetrics, pass: stabPass, exitCode: stabExit };
+    log(`${stabPass ? '✓' : '✗'} Stability: ${formatMetrics(stabMetrics)}${pageNote(stabMetrics, settings)} — exit=${stabExit}${stabStarved ? ' ⚠ VU-STARVED (недостовірно)' : ''}`);
+    phaseResults.stability = { rps: stableRps, metrics: stabMetrics, pass: stabPass, exitCode: stabExit, vuStarved: stabStarved };
 
     if (phaseOnly === 'stability') return phaseResults;
   }
@@ -335,13 +446,13 @@ async function runPhase(scriptInfo, runId, configs, { quick = false, phaseOnly =
     for (let attempt = 1; attempt <= settings.soak_max_retries; attempt++) {
       log(`   Soak attempt ${attempt}/${settings.soak_max_retries} at RPS=${soakRps}`);
       const soakPath = resolve(resultsDir, `soak_attempt${attempt}.json`);
-      const { exitCode: soakExit, metrics: soakMetrics } = await runK6(
+      const { exitCode: soakExit, metrics: soakMetrics, vuStarved: soakStarved } = await runK6Scaled(
         resolve(ROOT, scriptPath),
         { rps: soakRps, duration: settings.soak_duration, summaryPath: soakPath, runLabel: `${name}_soak_${attempt}`, settings }
       );
       const soakPass = sloPass(soakMetrics, settings);
-      log(`${soakPass ? '✓' : '✗'} Soak attempt ${attempt}: ${formatMetrics(soakMetrics)} — exit=${soakExit}`);
-      soakResults.push({ attempt, rps: soakRps, metrics: soakMetrics, pass: soakPass, exitCode: soakExit });
+      log(`${soakPass ? '✓' : '✗'} Soak attempt ${attempt}: ${formatMetrics(soakMetrics)}${pageNote(soakMetrics, settings)} — exit=${soakExit}${soakStarved ? ' ⚠ VU-STARVED (недостовірно)' : ''}`);
+      soakResults.push({ attempt, rps: soakRps, metrics: soakMetrics, pass: soakPass, exitCode: soakExit, vuStarved: soakStarved });
 
       if (soakPass) { soakPassed = true; break; }
 
@@ -373,13 +484,13 @@ async function runPhase(scriptInfo, runId, configs, { quick = false, phaseOnly =
     log(`   Duration: ${settings.peak_burst_duration}`);
 
     const peakPath = resolve(resultsDir, 'peak_burst.json');
-    const { exitCode: peakExit, metrics: peakMetrics } = await runK6(
+    const { exitCode: peakExit, metrics: peakMetrics, vuStarved: peakStarved } = await runK6Scaled(
       resolve(ROOT, scriptPath),
       { rps: peakRps, duration: settings.peak_burst_duration, summaryPath: peakPath, runLabel: `${name}_peak`, settings }
     );
     const peakPass = sloPass(peakMetrics, settings);
-    log(`${peakPass ? '✓' : '✗'} Peak burst: ${formatMetrics(peakMetrics)} — exit=${peakExit}`);
-    phaseResults.peak_burst = { rps: peakRps, metrics: peakMetrics, pass: peakPass, exitCode: peakExit };
+    log(`${peakPass ? '✓' : '✗'} Peak burst: ${formatMetrics(peakMetrics)}${pageNote(peakMetrics, settings)} — exit=${peakExit}${peakStarved ? ' ⚠ VU-STARVED (недостовірно)' : ''}`);
+    phaseResults.peak_burst = { rps: peakRps, metrics: peakMetrics, pass: peakPass, exitCode: peakExit, vuStarved: peakStarved };
   }
 
   return phaseResults;
@@ -435,6 +546,15 @@ export async function runAll(runId, {
     generatedAt: new Date().toISOString(),
     phaseOnly: phaseOnly || null,
     slo: { p95_ms: settings.slo_p95_ms, error_rate: settings.slo_error_rate },
+    // Actual durations used for this run (session.yaml overrides already
+    // applied by planner.mjs) — the report must read these instead of
+    // assuming phase defaults, since debugging runs often override them.
+    durations: {
+      stress_step: settings.step_duration,
+      stability:   settings.stability_duration,
+      soak:        settings.soak_duration,
+      peak_burst:  settings.peak_burst_duration,
+    },
     results: allResults,
   }, null, 2));
 

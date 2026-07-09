@@ -4,9 +4,12 @@ report:
 
 capture:
   first_party_only: true
-  allowed_extra_hosts:
-    - dev.api.k8s.construction-complete.myapp.com.ua  # первопартійний бекенд API
+  allowed_extra_hosts: []
   recapture: on-change
+  # Патерни URL які виключаються із захоплення (RegExp-рядки).
+  # _next/data/* — Next.js dynamic data routes з хешем білду, змінюються після кожного деплою.
+  exclude_url_patterns:
+    - "_next/data/"
 
 output:
   results_dir: results
@@ -19,7 +22,8 @@ rps_test:
   slo_error_rate: 0.01
 
   # VU pool: скільки VU виділяти на 1 RPS (з запасом)
-  vus_per_rps: 5
+  # 2 VU/RPS — баланс між запасом і лімітом ephemeral-портів macOS (~16k портів)
+  vus_per_rps: 2
   max_vus: 500
 
   # Автоматичне продовження між фазами.

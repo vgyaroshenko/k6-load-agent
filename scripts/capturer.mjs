@@ -66,11 +66,15 @@ export async function capturePage(pageConfig, settings) {
   const thirdPartyHosts = new Set();
   let subreqIndex = 0;
 
+  const excludePatterns = (captureSettings.exclude_url_patterns || []).map(p => new RegExp(p));
+
   page.on('request', (req) => {
     const reqUrl = req.url();
     const method = req.method();
     // Skip data: and blob: URLs
     if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) return;
+    // Skip dynamic URLs that change per build/deploy
+    if (excludePatterns.some(re => re.test(reqUrl))) return;
 
     const postData = req.postData();
     const entry = {
